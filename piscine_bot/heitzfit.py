@@ -19,7 +19,7 @@ class HeitzfitError(Exception):
 
 
 class Heitzfit:
-    def __init__(self, id_centre, timeout=30):
+    def __init__(self, id_centre, timeout=15):
         self.id_centre = id_centre
         self.api = f"{BASE_URL}/c/{id_centre}/ws"
         self.timeout = timeout

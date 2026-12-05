@@ -14,6 +14,7 @@ import time
 import unicodedata
 from datetime import date, datetime, timedelta
 
+import requests
 import yaml
 from dotenv import load_dotenv
 
@@ -26,7 +27,9 @@ from .textes import nom, quand, salle
 
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 FENETRE_JOURS = 3  # les réservations ouvrent 48h avant : aujourd'hui + 2 jours suffisent
-AVANCE_CONNEXION_S = 60  # connexion 1 min avant l'ouverture
+AVANCE_CONNEXION_S = 300  # connexion 5 min avant l'ouverture, avant la cohue de l'heure pile
+# Serveur HeitzFit saturé ou injoignable (fréquent à l'heure pile des ouvertures).
+RESEAU = (requests.Timeout, requests.ConnectionError)
 RETENTE_MAX_S = 180  # on réessaie pendant 3 min si HeitzFit n'a pas encore ouvert
 # Codes HeitzFit renvoyés quand la séance est hors de la période de réservation.
 PAS_ENCORE_OUVERT = {"PERIOD_EXCEEDED", "PERIOD_NOT_STARTED"}
@@ -102,8 +105,16 @@ class Bot:
         email, mdp = os.getenv("HEITZFIT_EMAIL"), os.getenv("HEITZFIT_PASSWORD")
         if not email or not mdp:
             raise SystemExit("HEITZFIT_EMAIL / HEITZFIT_PASSWORD manquants (.env ou secrets GitHub)")
-        self.hf.connexion(email, mdp)
-        self.connecte_a = time.monotonic()
+        for essai in range(1, 6):
+            try:
+                self.hf.connexion(email, mdp)
+                self.connecte_a = time.monotonic()
+                return
+            except RESEAU:
+                if essai == 5:
+                    raise
+                log(f"HeitzFit ne répond pas à la connexion (essai {essai}/5), nouvel essai.")
+                time.sleep(5 * essai)
 
     def voulue(self, s, ignorer_pause=False, ignorer_exclusions=False):
         """La séance correspond aux règles, hors pauses (vacances) et cours désactivés."""
@@ -220,6 +231,8 @@ class Bot:
             code = e.code or "ERREUR"
             explication = EXPLICATIONS.get(code, f"Erreur HeitzFit : {e.code or e}")
             self.echec(s, code, explication)
+        except RESEAU as e:
+            self.echec(s, "RESEAU", f"HeitzFit ne répondait plus ({type(e).__name__}).")
 
     def echec(self, s, code, explication):
         """Le bot retentera au passage suivant, mais ne prévient qu'une fois par séance et par erreur."""
@@ -247,7 +260,10 @@ class Bot:
         for ouverture, s in a_venir:
             log(f"Ouverture à {ouverture:%H:%M:%S} : en attente.")
             time.sleep(max(0, (ouverture - datetime.now(PARIS)).total_seconds() - AVANCE_CONNEXION_S))
-            self.connexion()  # session fraîche juste avant l'ouverture
+            try:
+                self.connexion()  # session fraîche juste avant l'ouverture
+            except RESEAU:
+                log("Reconnexion impossible : on garde la session du début du passage.")
             self.tenter(s, ouverture)
         log(f"Terminé : {self.echecs} échec(s).")
         return 1 if self.echecs else 0
@@ -267,6 +283,17 @@ class Bot:
                 if time.monotonic() > fin:
                     return False
                 time.sleep(1)
+            except RESEAU:
+                # La requête a pu aboutir côté serveur malgré le délai dépassé : on vérifie
+                # avant de réessayer, pour ne jamais réserver deux fois.
+                try:
+                    if seance["id"] in self.hf.mes_reservations():
+                        return True
+                except RESEAU + (HeitzfitError,):
+                    pass
+                if time.monotonic() > fin:
+                    raise
+                time.sleep(2)  # serveur saturé : on le laisse respirer un peu
 
     def surveiller(self):
         intervalle = self.config.get("intervalle_minutes", 10) * 60
