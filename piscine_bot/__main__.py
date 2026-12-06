@@ -30,6 +30,11 @@ FENETRE_JOURS = 3  # les réservations ouvrent 48h avant : aujourd'hui + 2 jours
 AVANCE_CONNEXION_S = 300  # connexion 5 min avant l'ouverture, avant la cohue de l'heure pile
 # Serveur HeitzFit saturé ou injoignable (fréquent à l'heure pile des ouvertures).
 RESEAU = (requests.Timeout, requests.ConnectionError)
+
+
+def sature(e):
+    """Panne réseau, ou erreur 5xx de HeitzFit (serveur débordé) : à retenter, pas un vrai refus."""
+    return isinstance(e, RESEAU) or (isinstance(e, HeitzfitError) and (e.status or 0) >= 500)
 RETENTE_MAX_S = 180  # on réessaie pendant 3 min si HeitzFit n'a pas encore ouvert
 # Codes HeitzFit renvoyés quand la séance est hors de la période de réservation.
 PAS_ENCORE_OUVERT = {"PERIOD_EXCEEDED", "PERIOD_NOT_STARTED"}
@@ -110,8 +115,8 @@ class Bot:
                 self.hf.connexion(email, mdp)
                 self.connecte_a = time.monotonic()
                 return
-            except RESEAU:
-                if essai == 5:
+            except RESEAU + (HeitzfitError,) as e:
+                if essai == 5 or not sature(e):
                     raise
                 log(f"HeitzFit ne répond pas à la connexion (essai {essai}/5), nouvel essai.")
                 time.sleep(5 * essai)
@@ -187,6 +192,12 @@ class Bot:
             log(f"[simulation] aucune séance correspondant aux règles dans les {FENETRE_JOURS} prochains jours.")
         for s in cibles:
             statut = self.etat.statut(s["id"])
+            if s["id"] in self.sur_compte and str(statut).startswith("echec:") and self.reel:
+                # HeitzFit a répondu par une erreur mais avait bien enregistré la réservation.
+                self.etat.marquer(s, RESERVEE)
+                log(f"RÉSERVÉ (confirmé après coup) : {afficher(s)}")
+                self.annoncer(s, "Séance réservée ✅")
+                continue
             if statut in (RESERVEE, ANNULEE) or s["id"] in self.sur_compte:
                 continue
             ouverture = s["debut"] - self.delai
@@ -218,13 +229,7 @@ class Bot:
             if self.reserver_des_ouverture(s, ouverture):
                 self.etat.marquer(s, RESERVEE)
                 log(f"RÉSERVÉ : {afficher(s)}")
-                detail = f"{nom(s)}, {quand(s['debut'])}\n{salle(s).capitalize()}."
-                if recuperee:
-                    titre, detail = "Place récupérée 🎉", "Une place s'est libérée et je l'ai prise :\n" + detail
-                else:
-                    titre = "Séance réservée ✅"
-                prevenir(titre, detail + "\n\nSi tu ne peux pas y aller, annule dans l'appli HeitzFit : "
-                         "je ne la reprendrai pas.", tags=["swimmer"], seance=s)
+                self.annoncer(s, "Place récupérée 🎉" if recuperee else "Séance réservée ✅", recuperee)
             else:
                 self.echec(s, "FERMEE", f"Toujours fermée après {RETENTE_MAX_S}s.")
         except HeitzfitError as e:
@@ -233,6 +238,13 @@ class Bot:
             self.echec(s, code, explication)
         except RESEAU as e:
             self.echec(s, "RESEAU", f"HeitzFit ne répondait plus ({type(e).__name__}).")
+
+    def annoncer(self, s, titre, recuperee=False):
+        detail = f"{nom(s)}, {quand(s['debut'])}\n{salle(s).capitalize()}."
+        if recuperee:
+            detail = "Une place s'est libérée et je l'ai prise :\n" + detail
+        prevenir(titre, detail + "\n\nSi tu ne peux pas y aller, annule dans l'appli HeitzFit : "
+                 "je ne la reprendrai pas.", tags=["swimmer"], seance=s)
 
     def echec(self, s, code, explication):
         """Le bot retentera au passage suivant, mais ne prévient qu'une fois par séance et par erreur."""
@@ -262,7 +274,7 @@ class Bot:
             time.sleep(max(0, (ouverture - datetime.now(PARIS)).total_seconds() - AVANCE_CONNEXION_S))
             try:
                 self.connexion()  # session fraîche juste avant l'ouverture
-            except RESEAU:
+            except RESEAU + (HeitzfitError,):
                 log("Reconnexion impossible : on garde la session du début du passage.")
             self.tenter(s, ouverture)
         log(f"Terminé : {self.echecs} échec(s).")
@@ -274,16 +286,23 @@ class Bot:
             time.sleep(0.2)
         fin = time.monotonic() + RETENTE_MAX_S
         while True:
+            erreur = None
             try:
                 self.hf.reserver(seance["id"])
                 return True
             except HeitzfitError as e:
-                if e.code not in PAS_ENCORE_OUVERT:
+                if sature(e):
+                    erreur = e
+                elif e.code not in PAS_ENCORE_OUVERT:
                     raise
-                if time.monotonic() > fin:
-                    return False
-                time.sleep(1)
-            except RESEAU:
+                else:
+                    if time.monotonic() > fin:
+                        return False
+                    time.sleep(1)
+                    continue
+            except RESEAU as e:
+                erreur = e
+            if erreur is not None:
                 # La requête a pu aboutir côté serveur malgré le délai dépassé : on vérifie
                 # avant de réessayer, pour ne jamais réserver deux fois.
                 try:
@@ -292,7 +311,7 @@ class Bot:
                 except RESEAU + (HeitzfitError,):
                     pass
                 if time.monotonic() > fin:
-                    raise
+                    raise erreur
                 time.sleep(2)  # serveur saturé : on le laisse respirer un peu
 
     def surveiller(self):
