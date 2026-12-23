@@ -314,6 +314,17 @@ class Bot:
                     raise erreur
                 time.sleep(2)  # serveur saturé : on le laisse respirer un peu
 
+    def panne_a_signaler(self):
+        """HeitzFit est souvent injoignable un court moment la nuit : on n'alerte qu'au 2e passage
+        raté de suite, puis tous les 12 passages si la panne dure."""
+        self.etat.extra["pannes"] = self.etat.extra.get("pannes", 0) + 1
+        self.etat.sauver()
+        return self.etat.extra["pannes"] % 12 == 2
+
+    def fin_de_panne(self):
+        if self.etat.extra.pop("pannes", None):
+            self.etat.sauver()
+
     def surveiller(self):
         intervalle = self.config.get("intervalle_minutes", 10) * 60
         log(f"Surveillance démarrée (vérification toutes les {intervalle // 60} min).")
@@ -367,8 +378,13 @@ def main():
     bot = Bot(config, Etat(args.etat), reel=args.reserver or args.surveiller or args.fenetre is not None)
     if args.fenetre is not None:
         try:
-            return bot.passage_unique(args.fenetre)
+            code = bot.passage_unique(args.fenetre)
+            bot.fin_de_panne()
+            return code
         except Exception as e:
+            if sature(e) and not bot.panne_a_signaler():
+                log(f"HeitzFit injoignable ({type(e).__name__}) : pas d'alerte, le prochain passage réessaiera.")
+                return 0
             admin("Bot piscine en erreur", f"{type(e).__name__} : {e}", tags=["warning"], priorite=4)
             raise
     if args.surveiller:
