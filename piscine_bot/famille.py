@@ -9,13 +9,16 @@ import re
 import unicodedata
 from datetime import date, datetime, timedelta
 
-from .heitzfit import PARIS
+from requests import RequestException
+
+from .heitzfit import PARIS, HeitzfitError
 from .notif import famille
 from .telegram import Telegram
 from .textes import date_longue, heure, ligne, nom
 
 SOIR = (19, 22)  # rappel de la veille et récapitulatif du dimanche entre 19h et 22h
 APERCU_JOURS = 14
+PAUSE_MAX_JOURS = 300  # plus long sans année écrite : dates inversées (« 10/1 au 5/1 »), on redemande
 
 
 def normaliser(texte):
@@ -39,27 +42,29 @@ def activite_exclue(seance, etat):
     return normaliser(seance["activity"]) in etat.extra.get("activites_exclues", [])
 
 
+def _date(jour, mois, annee):
+    return date(int(annee) + (2000 if len(str(annee)) == 2 else 0), int(mois), int(jour))
+
+
 def lire_dates(texte, aujourdhui):
-    """« pause 20/12 au 3/1 » -> (2026-12-20, 2027-01-03). Année devinée : la prochaine occurrence."""
-    trouve = re.findall(r"(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?", texte)
+    """« pause 20/12 au 3/1 » -> (2026-12-20, 2027-01-03). Sans année, c'est la première période
+    qui n'est pas finie : une pause déjà commencée compte pour cette année, pas pour la suivante."""
+    trouve = re.findall(r"(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{4}|\d{2})(?![/.-]?\d))?(?!\d)", texte)
     if len(trouve) != 2:
         return None
-    dates = []
-    for j, m, a in trouve:
+    (j1, m1, a1), (j2, m2, a2) = trouve
+    for annee in range(aujourdhui.year - 1, aujourdhui.year + 2):
         try:
-            if a:
-                d = date(int(a) + (2000 if len(a) == 2 else 0), int(m), int(j))
-            else:
-                d = date(aujourdhui.year, int(m), int(j))
-                if d < aujourdhui - timedelta(days=1):
-                    d = d.replace(year=d.year + 1)
+            du = _date(j1, m1, a1 or annee)
+            au = _date(j2, m2, a2 or du.year)
+            if au < du and not a2:
+                au = _date(j2, m2, du.year + 1)
         except ValueError:
-            return None
-        dates.append(d)
-    du, au = dates
-    if au < du:
-        au = au.replace(year=au.year + 1)
-    return du, au
+            continue
+        if au < max(du, aujourdhui) or ((au - du).days > PAUSE_MAX_JOURS and not (a1 and a2)):
+            continue
+        return du, au
+    return None
 
 
 # --- Contenu des messages ----------------------------------------------------
@@ -123,20 +128,21 @@ def rappels(bot):
     aujourdhui = maintenant.date().isoformat()
     demain = maintenant.date() + timedelta(days=1)
 
+    # HeitzFit est lu avant de noter « envoyé » : s'il ne répond pas, le passage suivant réessaie.
     if bot.etat.extra.get("rappel") != aujourdhui:
+        liste = [s for s in mes_seances(bot) if s["debut"].date() == demain]
         bot.etat.extra["rappel"] = aujourdhui
         bot.etat.sauver()
-        liste = [s for s in mes_seances(bot) if s["debut"].date() == demain]
         if liste:
             detail = "\n".join(f"• {heure(s['debut'])} : {nom(s)}" for s in liste)
             famille("Piscine demain 🏊", f"{detail}\n\nN'oublie pas ton maillot 🙂", tags=["bell"],
                     seance=liste[0], copie_admin=False)
 
     if maintenant.weekday() == 6 and bot.etat.extra.get("recap") != aujourdhui:
+        semaine = texte_semaine(bot, demain).removeprefix("Ta semaine piscine :\n\n")
         bot.etat.extra["recap"] = aujourdhui
         bot.etat.sauver()
-        famille("Ta semaine piscine", texte_semaine(bot, demain).removeprefix("Ta semaine piscine :\n\n"),
-                tags=["calendar"], copie_admin=False)
+        famille("Ta semaine piscine", semaine, tags=["calendar"], copie_admin=False)
 
 
 # --- Bot Telegram ------------------------------------------------------------
@@ -148,9 +154,9 @@ def cours_disponibles(bot):
                                                                             ignorer_exclusions=True)})
 
 
-def boutons_cours(bot):
+def boutons_cours(bot, cours):
     exclues = bot.etat.extra.get("activites_exclues", [])
-    return [[(f"{'🚫' if c in exclues else '✅'} {c.capitalize()}", f"cours:{c}")] for c in cours_disponibles(bot)]
+    return [[(f"{'🚫' if c in exclues else '✅'} {c.capitalize()}", f"cours:{c}")] for c in cours]
 
 
 def texte_pauses(bot):
@@ -191,7 +197,7 @@ def repondre(bot, tg, texte):
                        boutons=[[("1 semaine", "pause:7"), ("2 semaines", "pause:14")],
                                 [("3 semaines", "pause:21"), ("▶️ Reprendre", "reprendre")]])
     elif "COURS" in t:
-        boutons = boutons_cours(bot)
+        boutons = boutons_cours(bot, cours_disponibles(bot))
         tg.envoyer("Touche un cours pour l'activer ✅ ou le désactiver 🚫 :" if boutons else
                    "Aucun cours prévu dans le planning pour l'instant.", boutons=boutons or None)
     else:
@@ -207,6 +213,7 @@ def bouton(bot, tg, donnee):
         repondre(bot, tg, "reprendre")
     elif donnee.startswith("cours:"):
         cours = donnee.split(":", 1)[1]
+        disponibles = cours_disponibles(bot)  # lu d'abord : si HeitzFit ne répond pas, rien ne change
         exclues = bot.etat.extra.setdefault("activites_exclues", [])
         if cours in exclues:
             exclues.remove(cours)
@@ -215,7 +222,7 @@ def bouton(bot, tg, donnee):
             exclues.append(cours)
             msg = f"🚫 {cours.capitalize()} : je ne le réserve plus."
         bot.etat.sauver()
-        tg.envoyer(msg, boutons=boutons_cours(bot))
+        tg.envoyer(msg, boutons=boutons_cours(bot, disponibles))
 
 
 def traiter_messages(bot, log):
@@ -227,16 +234,28 @@ def traiter_messages(bot, log):
     for u in tg.nouvelles(offset):
         bot.etat.extra["telegram_offset"] = u["update_id"] + 1
         bot.etat.sauver()
-        if "callback_query" in u:
-            cb = u["callback_query"]
-            tg.acquitter(cb["id"])
-            if str(cb.get("message", {}).get("chat", {}).get("id")) == tg.chat_id:
-                bouton(bot, tg, cb.get("data", ""))
-                log("Telegram : bouton traité.")
-        elif "message" in u:
-            msg = u["message"]
-            if str(msg.get("chat", {}).get("id")) != tg.chat_id:
-                continue  # bot privé : on ne répond pas aux inconnus
-            repondre(bot, tg, msg.get("text", ""))
-            log("Telegram : message traité.")
+        try:
+            traiter(bot, tg, u, log)
+        except (RequestException, HeitzfitError) as e:
+            panne(tg, log, e)
 
+
+def panne(tg, log, e):
+    """Le message est déjà marqué comme lu : on répond au lieu de l'ignorer."""
+    log(f"Telegram : HeitzFit n'a pas répondu ({type(e).__name__}).")
+    tg.envoyer("Le site de la piscine ne répond pas pour l'instant. Redemande-moi dans une heure 🙂")
+
+
+def traiter(bot, tg, u, log):
+    if "callback_query" in u:
+        cb = u["callback_query"]
+        tg.acquitter(cb["id"])
+        if str(cb.get("message", {}).get("chat", {}).get("id")) == tg.chat_id:
+            bouton(bot, tg, cb.get("data", ""))
+            log("Telegram : bouton traité.")
+    elif "message" in u:
+        msg = u["message"]
+        if str(msg.get("chat", {}).get("id")) != tg.chat_id:
+            return  # bot privé : on ne répond pas aux inconnus
+        repondre(bot, tg, msg.get("text", ""))
+        log("Telegram : message traité.")

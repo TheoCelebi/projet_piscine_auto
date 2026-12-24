@@ -70,6 +70,15 @@ Canaux (secrets GitHub, tous facultatifs) :
 
 Les pauses de vacances se règlent aussi dans le menu (`Pauses (vacances)`), ou dans `config.yaml` (`pauses:`).
 
+## Tests
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q tests
+```
+
+Ils n'utilisent ni HeitzFit, ni ntfy, ni Telegram : aucune réservation possible. GitHub les lance à chaque envoi.
+
 ## Sécurité
 
 - Les identifiants vont dans un fichier `.env` local, jamais versionné (voir `.env.example`).
